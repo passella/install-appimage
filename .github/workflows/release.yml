@@ -26,6 +26,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_release: ${{ steps.release_state.outputs.should_release }}
 
     steps:
       - name: Checkout repository
@@ -135,6 +136,81 @@ jobs:
               ;;
           esac
 
+      - name: Check release immutability
+        id: release_state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ENCODED_TAG="$(jq -rn --arg v "${TAG}" '$v|@uri')"
+          TAG_SHA=""
+          if REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${ENCODED_TAG}" 2>&1)"; then
+            OBJ_TYPE="$(printf '%s' "${REF_JSON}" | jq -r --arg r "refs/tags/${TAG}" 'if type == "array" then ([.[] | select(.ref == $r)][0].object.type // "") elif .ref == $r then (.object.type // "") else "" end')"
+            OBJ_SHA="$(printf '%s' "${REF_JSON}" | jq -r --arg r "refs/tags/${TAG}" 'if type == "array" then ([.[] | select(.ref == $r)][0].object.sha // "") elif .ref == $r then (.object.sha // "") else "" end')"
+            if [ -n "${OBJ_TYPE}" ] && [ -n "${OBJ_SHA}" ]; then
+              DEPTH=0
+              while [ "${OBJ_TYPE}" = "tag" ]; do
+                DEPTH=$((DEPTH + 1))
+                if [ "${DEPTH}" -gt 8 ]; then
+                  echo "Error: annotated tag dereference depth exceeded for '${TAG}'." >&2
+                  exit 1
+                fi
+                TAG_OBJ_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${OBJ_SHA}")"
+                OBJ_TYPE="$(printf '%s' "${TAG_OBJ_JSON}" | jq -r '.object.type // ""')"
+                OBJ_SHA="$(printf '%s' "${TAG_OBJ_JSON}" | jq -r '.object.sha // ""')"
+              done
+              if [ "${OBJ_TYPE}" != "commit" ] || [ -z "${OBJ_SHA}" ]; then
+                echo "Error: remote tag '${TAG}' resolved to unsupported object type '${OBJ_TYPE}'." >&2
+                exit 1
+              fi
+              TAG_SHA="${OBJ_SHA}"
+            fi
+          elif ! printf '%s' "${REF_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to query remote ref for tag '${TAG}': ${REF_JSON}" >&2
+            exit 1
+          fi
+
+          RELEASE_EXISTS="false"
+          if RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_TAG}" 2>&1)"; then
+            RELEASE_EXISTS="true"
+          elif ! printf '%s' "${RELEASE_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to query GitHub Release for tag '${TAG}': ${RELEASE_JSON}" >&2
+            exit 1
+          fi
+
+          if [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" != "tag" ]; then
+            if [ -n "${TAG_SHA}" ] || [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Skipping release for '${TAG}': tag (${TAG_SHA:-absent}) or GitHub Release (exists=${RELEASE_EXISTS}) already exists (immutable release policy)."
+              printf 'should_release=false\n' >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          elif [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" = "tag" ]; then
+            if [ -z "${TAG_SHA}" ] || [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "Error: remote tag '${TAG}' resolved to '${TAG_SHA:-absent}', expected '${GITHUB_SHA}'." >&2
+              exit 1
+            fi
+            if [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+              exit 1
+            fi
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+              exit 1
+            fi
+            if [ -n "${TAG_SHA}" ] && [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "Error: remote tag '${TAG}' already exists at '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
+              exit 1
+            fi
+          fi
+
+          printf 'should_release=true\n' >> "${GITHUB_OUTPUT}"
+
       - name: Validate shell scripts (bash -n & shellcheck)
         run: |
           set -euo pipefail
@@ -198,6 +274,7 @@ jobs:
   build:
     name: Build Static Musl (${{ matrix.target }})
     needs: [check]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -294,6 +371,7 @@ jobs:
   smoke:
     name: Smoke Test Static Musl (${{ matrix.target }})
     needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -375,7 +453,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [check, build, smoke]
-    if: (github.event_name == 'push' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
+    if: needs.check.outputs.should_release == 'true' && ((github.event_name == 'push' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')))
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -526,6 +604,17 @@ jobs:
             echo "Error: remote tag '${TAG}' points to '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
             exit 1
           fi
+          if [ "${REF_TYPE}" != "tag" ] && [ -n "${TAG_SHA}" ] && [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "Error: remote tag '${TAG}' already exists at '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
+            exit 1
+          fi
+          if RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_TAG}" 2>&1)"; then
+            echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+            exit 1
+          elif ! printf '%s' "${RELEASE_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to verify absence of GitHub Release '${TAG}': ${RELEASE_JSON}" >&2
+            exit 1
+          fi
 
           RELEASE_ARGS=(
             "${TAG}"
@@ -541,14 +630,4 @@ jobs:
             RELEASE_ARGS+=(--prerelease)
           fi
 
-          if gh release view "${TAG}" &>/dev/null; then
-            if [ "${REF_TYPE}" = "tag" ]; then
-              gh release delete "${TAG}" --yes || true
-            else
-              gh release delete "${TAG}" --yes --cleanup-tag || true
-            fi
-          fi
-          if [ "${REF_TYPE}" != "tag" ] && [ -n "${TAG_SHA}" ]; then
-            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${ENCODED_TAG}" &>/dev/null || true
-          fi
           gh release create "${RELEASE_ARGS[@]}"

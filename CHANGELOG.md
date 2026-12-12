@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-12
+
+### Security & Dependencies
+
+- Updated `serde_json` to `1.0.157` in `Cargo.lock` and `fuzz/Cargo.lock` to resolve `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`.
+- Replaced yanked lockfile crates `serde`, `serde_core`, and `serde_derive` (`1.0.229` -> `1.0.230`) and `pin-project-lite` (`0.2.18` -> `0.2.19`) in `Cargo.lock` and `fuzz/Cargo.lock`.
+- Synchronized `fuzz/Cargo.lock` with `Cargo.lock` (`anyhow` `1.0.105`, `clap` / `clap_builder` `4.6.10`, `sha2` `0.11.3`).
+
+### Changed
+
+- Made `.github/workflows/release.yml` strictly immutable and idempotent on branch pushes (`main`/`master`): `check` exposes `should_release` and cleanly skips `build`, `smoke`, and `publish` when tag or GitHub Release `v<version>` already exists, removing destructive release/tag deletion logic that conflicted with `.github/ruleset-release-tags.json` and failing closed if a release already exists.
+- Configured `.github/dependabot.yml` to track both `"/"` and `"/fuzz"` in the grouped `cargo-dependencies` ecosystem while keeping the 7-day `cooldown`.
+
 ## [0.2.1] - 2026-11-22
 
 ### Fixed
