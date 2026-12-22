@@ -38,7 +38,7 @@ jobs:
           set -euo pipefail
           command -v shellcheck >/dev/null 2>&1 || {
             sudo apt-get update
-            sudo apt-get install -y shellcheck
+            sudo apt-get install -y --no-install-recommends shellcheck
           }
           for script in install.sh uninstall.sh; do
             test -f "${script}"
@@ -425,29 +425,29 @@ jobs:
           CARGO_DENY_SHA256: "98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786"
         run: |
           set -euo pipefail
-          TMP_DIR="$(mktemp -d)"
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/security-audit.XXXXXX")"
           trap 'rm -rf "${TMP_DIR}"' EXIT
 
           AUDIT_ARCHIVE="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz"
           AUDIT_URL="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/${AUDIT_ARCHIVE}"
-          curl -fsSL --retry 3 -o "${TMP_DIR}/${AUDIT_ARCHIVE}" "${AUDIT_URL}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-redirs 3 -o "${TMP_DIR}/${AUDIT_ARCHIVE}" "${AUDIT_URL}"
           printf '%s  %s/%s\n' "${CARGO_AUDIT_SHA256}" "${TMP_DIR}" "${AUDIT_ARCHIVE}" | sha256sum -c -
-          tar -xzf "${TMP_DIR}/${AUDIT_ARCHIVE}" -C "${TMP_DIR}"
+          tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${AUDIT_ARCHIVE}" -C "${TMP_DIR}"
           AUDIT_BIN="${TMP_DIR}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
           "${AUDIT_BIN}" audit --file Cargo.lock --deny warnings
           "${AUDIT_BIN}" audit --file fuzz/Cargo.lock --deny warnings
 
           DENY_ARCHIVE="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
           DENY_URL="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${DENY_ARCHIVE}"
-          curl -fsSL --retry 3 -o "${TMP_DIR}/${DENY_ARCHIVE}" "${DENY_URL}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-redirs 3 -o "${TMP_DIR}/${DENY_ARCHIVE}" "${DENY_URL}"
           printf '%s  %s/%s\n' "${CARGO_DENY_SHA256}" "${TMP_DIR}" "${DENY_ARCHIVE}" | sha256sum -c -
-          tar -xzf "${TMP_DIR}/${DENY_ARCHIVE}" -C "${TMP_DIR}"
+          tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${DENY_ARCHIVE}" -C "${TMP_DIR}"
           DENY_BIN="${TMP_DIR}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
           "${DENY_BIN}" --manifest-path Cargo.toml --locked --all-features check
           "${DENY_BIN}" --manifest-path fuzz/Cargo.toml --config deny.toml --locked check
 
   workflow-audit:
-    name: Workflow Security Audit (zizmor)
+    name: Workflow Security Audit (zizmor & actionlint)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -465,6 +465,9 @@ jobs:
           advanced-security: false
           online-audits: true
           persona: pedantic
+
+      - name: Run actionlint
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
 
   fuzz-smoke:
     name: Weekly Cargo Fuzz Smoke
